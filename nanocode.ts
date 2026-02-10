@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**nanocode - minimal claude code alternative*/
 
-import { Glob } from "bun";
+import { $, Glob } from "bun";
 import { readFileSync, writeFileSync, statSync, readdirSync } from "fs";
 import { join, resolve } from "path";
 
@@ -13,14 +13,12 @@ const MODEL =
   process.env.MODEL ??
   (OPENROUTER_KEY ? "anthropic/claude-opus-4.5" : "claude-opus-4-5");
 
-// ANSI colors
 const RESET = "\x1b[0m",
   BOLD = "\x1b[1m",
   DIM = "\x1b[2m";
 const BLUE = "\x1b[34m",
   CYAN = "\x1b[36m",
   GREEN = "\x1b[32m",
-  _YELLOW = "\x1b[33m",
   RED = "\x1b[31m";
 
 // --- Tool implementations ---
@@ -29,16 +27,12 @@ type ToolArgs = Record<string, any>;
 
 function read(args: ToolArgs): string {
   const lines = readFileSync(args.path, "utf-8").split("\n");
-  // preserve trailing newline representation
   if (lines[lines.length - 1] === "") lines.pop();
-  const offset: number = args.offset ?? 0;
-  const limit: number = args.limit ?? lines.length;
-  const selected = lines.slice(offset, offset + limit);
-  return selected
-    .map(
-      (line, idx) =>
-        `${String(offset + idx + 1).padStart(4)}| ${line}`
-    )
+  const offset = args.offset ?? 0;
+  const limit = args.limit ?? lines.length;
+  return lines
+    .slice(offset, offset + limit)
+    .map((line, idx) => `${String(offset + idx + 1).padStart(4)}| ${line}`)
     .join("\n");
 }
 
@@ -49,23 +43,20 @@ function write(args: ToolArgs): string {
 
 function edit(args: ToolArgs): string {
   const text = readFileSync(args.path, "utf-8");
-  const old: string = args.old;
-  const replacement: string = args.new;
-  if (!text.includes(old)) return "error: old_string not found";
-  const count = text.split(old).length - 1;
+  if (!text.includes(args.old)) return "error: old_string not found";
+  const count = text.split(args.old).length - 1;
   if (!args.all && count > 1)
     return `error: old_string appears ${count} times, must be unique (use all=true)`;
   const result = args.all
-    ? text.replaceAll(old, replacement)
-    : text.replace(old, replacement);
+    ? text.replaceAll(args.old, args.new)
+    : text.replace(args.old, args.new);
   writeFileSync(args.path, result);
   return "ok";
 }
 
 function glob(args: ToolArgs): string {
   const basePath = args.path ?? ".";
-  const pattern = args.pat;
-  const g = new Glob(pattern);
+  const g = new Glob(args.pat);
   const files: { path: string; mtime: number }[] = [];
   for (const match of g.scanSync({ cwd: resolve(basePath) })) {
     const fullPath = join(basePath, match);
@@ -112,48 +103,12 @@ function grep(args: ToolArgs): string {
 }
 
 async function bash(args: ToolArgs): Promise<string> {
-  const proc = Bun.spawn(["sh", "-c", args.cmd], {
-    stdout: "pipe",
-    stderr: "pipe",
-    cwd: process.cwd(),
-  });
-
-  const outputLines: string[] = [];
-  const reader = proc.stdout.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop()!;
-      for (const line of lines) {
-        console.log(`  ${DIM}│ ${line}${RESET}`);
-        outputLines.push(line + "\n");
-      }
-    }
-    if (buffer) {
-      console.log(`  ${DIM}│ ${buffer}${RESET}`);
-      outputLines.push(buffer);
-    }
-  } catch {}
-
-  // Also capture stderr
-  const stderrText = await new Response(proc.stderr).text();
-  if (stderrText) {
-    for (const line of stderrText.split("\n")) {
-      if (line) {
-        console.log(`  ${DIM}│ ${line}${RESET}`);
-        outputLines.push(line + "\n");
-      }
-    }
+  const lines: string[] = [];
+  for await (const line of $`${{ raw: args.cmd }} 2>&1`.nothrow().lines()) {
+    console.log(`  ${DIM}│ ${line}${RESET}`);
+    lines.push(line);
   }
-
-  await proc.exited;
-  return outputLines.join("").trim() || "(empty)";
+  return lines.join("\n") || "(empty)";
 }
 
 // --- Tool definitions ---
@@ -280,13 +235,6 @@ async function main() {
   const messages: any[] = [];
   const systemPrompt = `Concise coding assistant. cwd: ${process.cwd()}`;
 
-  const prompt = (): string | null => {
-    process.stdout.write(`${BOLD}${BLUE}❯${RESET} `);
-    // Bun supports prompt() but we use console.write + readLine for consistency
-    return (globalThis as any).prompt?.("") ?? null;
-  };
-
-  // Use Bun's readline
   const rl = require("readline").createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -315,7 +263,6 @@ async function main() {
 
       messages.push({ role: "user", content: userInput });
 
-      // Agentic loop: keep calling API until no more tool calls
       while (true) {
         const response = await callApi(messages, systemPrompt);
         const contentBlocks: any[] = response.content ?? [];
@@ -329,20 +276,16 @@ async function main() {
           if (block.type === "tool_use") {
             const toolName: string = block.name;
             const toolArgs: ToolArgs = block.input;
-            const firstVal = String(Object.values(toolArgs)[0] ?? "");
-            const argPreview = firstVal.slice(0, 50);
+            const argPreview = String(Object.values(toolArgs)[0] ?? "").slice(0, 50);
             console.log(
-              `\n${GREEN}⏺ ${toolName.charAt(0).toUpperCase() + toolName.slice(1)}${RESET}(${DIM}${argPreview}${RESET})`
+              `\n${GREEN}⏺ ${toolName[0].toUpperCase()}${toolName.slice(1)}${RESET}(${DIM}${argPreview}${RESET})`
             );
 
             const result = await runTool(toolName, toolArgs);
             const resultLines = result.split("\n");
             let preview = resultLines[0].slice(0, 60);
-            if (resultLines.length > 1) {
-              preview += ` ... +${resultLines.length - 1} lines`;
-            } else if (resultLines[0].length > 60) {
-              preview += "...";
-            }
+            if (resultLines.length > 1) preview += ` ... +${resultLines.length - 1} lines`;
+            else if (resultLines[0].length > 60) preview += "...";
             console.log(`  ${DIM}⎿  ${preview}${RESET}`);
 
             toolResults.push({
