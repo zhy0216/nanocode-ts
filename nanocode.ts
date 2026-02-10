@@ -1,17 +1,25 @@
 #!/usr/bin/env bun
-/**nanocode - minimal claude code alternative*/
+/**nanocode - minimal claude code alternative, powered by ai-sdk*/
 
 import { $, Glob } from "bun";
 import { readFileSync, writeFileSync, statSync, readdirSync } from "fs";
 import { join, resolve } from "path";
+import { generateText, tool, stepCountIs } from "ai";
+import { createAnthropic } from "@ai-sdk/anthropic";
+import { createOpenAI } from "@ai-sdk/openai";
+import { z } from "zod";
 
 const OPENROUTER_KEY = process.env.OPENROUTER_API_KEY;
-const API_URL = OPENROUTER_KEY
-  ? "https://openrouter.ai/api/v1/messages"
-  : "https://api.anthropic.com/v1/messages";
-const MODEL =
+const MODEL_ID =
   process.env.MODEL ??
   (OPENROUTER_KEY ? "anthropic/claude-opus-4.5" : "claude-opus-4-5");
+
+const model = OPENROUTER_KEY
+  ? createOpenAI({
+      baseURL: "https://openrouter.ai/api/v1",
+      apiKey: OPENROUTER_KEY,
+    })(MODEL_ID)
+  : createAnthropic()(MODEL_ID);
 
 const RESET = "\x1b[0m",
   BOLD = "\x1b[1m",
@@ -21,230 +29,179 @@ const BLUE = "\x1b[34m",
   GREEN = "\x1b[32m",
   RED = "\x1b[31m";
 
-// --- Tool implementations ---
-
-type ToolArgs = Record<string, any>;
-
-function read(args: ToolArgs): string {
-  const lines = readFileSync(args.path, "utf-8").split("\n");
-  if (lines[lines.length - 1] === "") lines.pop();
-  const offset = args.offset ?? 0;
-  const limit = args.limit ?? lines.length;
-  return lines
-    .slice(offset, offset + limit)
-    .map((line, idx) => `${String(offset + idx + 1).padStart(4)}| ${line}`)
-    .join("\n");
+function logged(name, description, inputSchema, fn) {
+  return tool({
+    description,
+    inputSchema,
+    execute: async (args) => {
+      const preview = String(Object.values(args)[0] ?? "").slice(0, 50);
+      console.log(
+        `\n${GREEN}⏺ ${name[0].toUpperCase()}${name.slice(1)}${RESET}(${DIM}${preview}${RESET})`,
+      );
+      try {
+        const result = await fn(args);
+        const lines = result.split("\n");
+        let out = lines[0].slice(0, 60);
+        if (lines.length > 1) out += ` ... +${lines.length - 1} lines`;
+        else if (lines[0].length > 60) out += "...";
+        console.log(`  ${DIM}⎿  ${out}${RESET}`);
+        return result;
+      } catch (err) {
+        const msg = `error: ${err}`;
+        console.log(`  ${DIM}⎿  ${msg}${RESET}`);
+        return msg;
+      }
+    },
+  });
 }
 
-function write(args: ToolArgs): string {
-  writeFileSync(args.path, args.content);
-  return "ok";
-}
+const tools = {
+  read: logged(
+    "read",
+    "Read file with line numbers (file path, not directory)",
+    z.object({
+      path: z.string(),
+      offset: z.number().optional(),
+      limit: z.number().optional(),
+    }),
+    ({ path, offset, limit }) => {
+      const lines = readFileSync(path, "utf-8").split("\n");
+      if (lines.at(-1) === "") lines.pop();
+      const o = offset ?? 0;
+      const l = limit ?? lines.length;
+      return lines
+        .slice(o, o + l)
+        .map((line, idx) => `${String(o + idx + 1).padStart(4)}| ${line}`)
+        .join("\n");
+    },
+  ),
 
-function edit(args: ToolArgs): string {
-  const text = readFileSync(args.path, "utf-8");
-  if (!text.includes(args.old)) return "error: old_string not found";
-  const count = text.split(args.old).length - 1;
-  if (!args.all && count > 1)
-    return `error: old_string appears ${count} times, must be unique (use all=true)`;
-  const result = args.all
-    ? text.replaceAll(args.old, args.new)
-    : text.replace(args.old, args.new);
-  writeFileSync(args.path, result);
-  return "ok";
-}
+  write: logged(
+    "write",
+    "Write content to file",
+    z.object({ path: z.string(), content: z.string() }),
+    ({ path, content }) => {
+      writeFileSync(path, content);
+      return "ok";
+    },
+  ),
 
-function glob(args: ToolArgs): string {
-  const basePath = args.path ?? ".";
-  const g = new Glob(args.pat);
-  const files: { path: string; mtime: number }[] = [];
-  for (const match of g.scanSync({ cwd: resolve(basePath) })) {
-    const fullPath = join(basePath, match);
-    try {
-      const st = statSync(fullPath);
-      if (st.isFile()) files.push({ path: fullPath, mtime: st.mtimeMs });
-    } catch {
-      files.push({ path: fullPath, mtime: 0 });
-    }
-  }
-  files.sort((a, b) => b.mtime - a.mtime);
-  return files.map((f) => f.path).join("\n") || "none";
-}
+  edit: logged(
+    "edit",
+    "Replace old with new in file (old must be unique unless all=true)",
+    z.object({
+      path: z.string(),
+      old: z.string(),
+      new: z.string(),
+      all: z.boolean().optional(),
+    }),
+    ({ path, old: oldStr, new: newStr, all }) => {
+      const text = readFileSync(path, "utf-8");
+      if (!text.includes(oldStr)) return "error: old_string not found";
+      const count = text.split(oldStr).length - 1;
+      if (!all && count > 1)
+        return `error: old_string appears ${count} times, must be unique (use all=true)`;
+      writeFileSync(
+        path,
+        all ? text.replaceAll(oldStr, newStr) : text.replace(oldStr, newStr),
+      );
+      return "ok";
+    },
+  ),
 
-function grep(args: ToolArgs): string {
-  const pattern = new RegExp(args.pat);
-  const basePath = resolve(args.path ?? ".");
-  const hits: string[] = [];
-
-  function walk(dir: string) {
-    if (hits.length >= 50) return;
-    try {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (hits.length >= 50) return;
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (!entry.name.startsWith(".") && entry.name !== "node_modules")
-            walk(full);
-        } else if (entry.isFile()) {
-          try {
-            const lines = readFileSync(full, "utf-8").split("\n");
-            for (let i = 0; i < lines.length && hits.length < 50; i++) {
-              if (pattern.test(lines[i]))
-                hits.push(`${full}:${i + 1}:${lines[i]}`);
-            }
-          } catch {}
+  glob: logged(
+    "glob",
+    "Find files by pattern, sorted by mtime",
+    z.object({ pat: z.string(), path: z.string().optional() }),
+    ({ pat, path: basePath }) => {
+      const base = basePath ?? ".";
+      const files = [];
+      for (const match of new Glob(pat).scanSync({ cwd: resolve(base) })) {
+        const full = join(base, match);
+        try {
+          const st = statSync(full);
+          if (st.isFile()) files.push({ path: full, mtime: st.mtimeMs });
+        } catch {
+          files.push({ path: full, mtime: 0 });
         }
       }
-    } catch {}
-  }
+      files.sort((a, b) => b.mtime - a.mtime);
+      return files.map((f) => f.path).join("\n") || "none";
+    },
+  ),
 
-  walk(basePath);
-  return hits.join("\n") || "none";
-}
+  grep: logged(
+    "grep",
+    "Search files for regex pattern",
+    z.object({ pat: z.string(), path: z.string().optional() }),
+    ({ pat, path: searchPath }) => {
+      const pattern = new RegExp(pat);
+      const basePath = resolve(searchPath ?? ".");
+      const hits = [];
 
-async function bash(args: ToolArgs): Promise<string> {
-  const lines: string[] = [];
-  for await (const line of $`${{ raw: args.cmd }} 2>&1`.nothrow().lines()) {
-    console.log(`  ${DIM}│ ${line}${RESET}`);
-    lines.push(line);
-  }
-  return lines.join("\n") || "(empty)";
-}
+      function walk(dir) {
+        if (hits.length >= 50) return;
+        try {
+          for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            if (hits.length >= 50) return;
+            const full = join(dir, entry.name);
+            if (entry.isDirectory()) {
+              if (!entry.name.startsWith(".") && entry.name !== "node_modules")
+                walk(full);
+            } else if (entry.isFile()) {
+              try {
+                const lines = readFileSync(full, "utf-8").split("\n");
+                for (let i = 0; i < lines.length && hits.length < 50; i++) {
+                  if (pattern.test(lines[i]))
+                    hits.push(`${full}:${i + 1}:${lines[i]}`);
+                }
+              } catch {}
+            }
+          }
+        } catch {}
+      }
 
-// --- Tool definitions ---
+      walk(basePath);
+      return hits.join("\n") || "none";
+    },
+  ),
 
-type ToolDef = {
-  description: string;
-  params: Record<string, string>;
-  fn: (args: ToolArgs) => string | Promise<string>;
+  bash: logged(
+    "bash",
+    "Run shell command",
+    z.object({ cmd: z.string() }),
+    async ({ cmd }) => {
+      const lines = [];
+      for await (const line of $`${{ raw: cmd }} 2>&1`.nothrow().lines()) {
+        console.log(`  ${DIM}│ ${line}${RESET}`);
+        lines.push(line);
+      }
+      return lines.join("\n") || "(empty)";
+    },
+  ),
 };
 
-const TOOLS: Record<string, ToolDef> = {
-  read: {
-    description: "Read file with line numbers (file path, not directory)",
-    params: { path: "string", offset: "number?", limit: "number?" },
-    fn: read,
-  },
-  write: {
-    description: "Write content to file",
-    params: { path: "string", content: "string" },
-    fn: write,
-  },
-  edit: {
-    description:
-      "Replace old with new in file (old must be unique unless all=true)",
-    params: { path: "string", old: "string", new: "string", all: "boolean?" },
-    fn: edit,
-  },
-  glob: {
-    description: "Find files by pattern, sorted by mtime",
-    params: { pat: "string", path: "string?" },
-    fn: glob,
-  },
-  grep: {
-    description: "Search files for regex pattern",
-    params: { pat: "string", path: "string?" },
-    fn: grep,
-  },
-  bash: {
-    description: "Run shell command",
-    params: { cmd: "string" },
-    fn: bash,
-  },
-};
-
-async function runTool(
-  name: string,
-  args: ToolArgs
-): Promise<string> {
-  try {
-    return await TOOLS[name].fn(args);
-  } catch (err) {
-    return `error: ${err}`;
-  }
+function separator() {
+  return `${DIM}${"─".repeat(Math.min(process.stdout.columns ?? 80, 80))}${RESET}`;
 }
 
-function makeSchema(): any[] {
-  return Object.entries(TOOLS).map(([name, { description, params }]) => {
-    const properties: Record<string, any> = {};
-    const required: string[] = [];
-    for (const [paramName, paramType] of Object.entries(params)) {
-      const isOptional = paramType.endsWith("?");
-      const baseType = paramType.replace("?", "");
-      properties[paramName] = {
-        type: baseType === "number" ? "integer" : baseType,
-      };
-      if (!isOptional) required.push(paramName);
-    }
-    return {
-      name,
-      description,
-      input_schema: { type: "object", properties, required },
-    };
-  });
-}
-
-async function callApi(
-  messages: any[],
-  systemPrompt: string
-): Promise<any> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "anthropic-version": "2023-06-01",
-  };
-  if (OPENROUTER_KEY) {
-    headers["Authorization"] = `Bearer ${OPENROUTER_KEY}`;
-  } else {
-    headers["x-api-key"] = process.env.ANTHROPIC_API_KEY ?? "";
-  }
-
-  const response = await fetch(API_URL, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      model: MODEL,
-      max_tokens: 8192,
-      system: systemPrompt,
-      messages,
-      tools: makeSchema(),
-    }),
-  });
-
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`API ${response.status}: ${body}`);
-  }
-
-  return response.json();
-}
-
-function separator(): string {
-  const cols = process.stdout.columns ?? 80;
-  return `${DIM}${"─".repeat(Math.min(cols, 80))}${RESET}`;
-}
-
-function renderMarkdown(text: string): string {
+function renderMarkdown(text) {
   return text.replace(/\*\*(.+?)\*\*/g, `${BOLD}$1${RESET}`);
 }
 
 async function main() {
   console.log(
-    `${BOLD}nanocode${RESET} | ${DIM}${MODEL} (${OPENROUTER_KEY ? "OpenRouter" : "Anthropic"}) | ${process.cwd()}${RESET}\n`
+    `${BOLD}nanocode${RESET} | ${DIM}${MODEL_ID} (${OPENROUTER_KEY ? "OpenRouter" : "Anthropic"}) | ${process.cwd()}${RESET}\n`,
   );
 
-  const messages: any[] = [];
-  const systemPrompt = `Concise coding assistant. cwd: ${process.cwd()}`;
-
+  const messages = [];
   const rl = require("readline").createInterface({
     input: process.stdin,
     output: process.stdout,
   });
-
-  const ask = (): Promise<string> =>
+  const ask = () =>
     new Promise((resolve) => {
-      rl.question(`${BOLD}${BLUE}❯${RESET} `, (answer: string) => {
-        resolve(answer);
-      });
+      rl.question(`${BOLD}${BLUE}❯${RESET} `, resolve);
     });
 
   while (true) {
@@ -263,47 +220,21 @@ async function main() {
 
       messages.push({ role: "user", content: userInput });
 
-      while (true) {
-        const response = await callApi(messages, systemPrompt);
-        const contentBlocks: any[] = response.content ?? [];
-        const toolResults: any[] = [];
+      const { response } = await generateText({
+        model,
+        system: `Concise coding assistant. cwd: ${process.cwd()}`,
+        messages,
+        tools,
+        maxOutputTokens: 8192,
+        stopWhen: stepCountIs(10),
+        onStepFinish({ text }) {
+          if (text) console.log(`\n${CYAN}⏺${RESET} ${renderMarkdown(text)}`);
+        },
+      });
 
-        for (const block of contentBlocks) {
-          if (block.type === "text") {
-            console.log(`\n${CYAN}⏺${RESET} ${renderMarkdown(block.text)}`);
-          }
-
-          if (block.type === "tool_use") {
-            const toolName: string = block.name;
-            const toolArgs: ToolArgs = block.input;
-            const argPreview = String(Object.values(toolArgs)[0] ?? "").slice(0, 50);
-            console.log(
-              `\n${GREEN}⏺ ${toolName[0].toUpperCase()}${toolName.slice(1)}${RESET}(${DIM}${argPreview}${RESET})`
-            );
-
-            const result = await runTool(toolName, toolArgs);
-            const resultLines = result.split("\n");
-            let preview = resultLines[0].slice(0, 60);
-            if (resultLines.length > 1) preview += ` ... +${resultLines.length - 1} lines`;
-            else if (resultLines[0].length > 60) preview += "...";
-            console.log(`  ${DIM}⎿  ${preview}${RESET}`);
-
-            toolResults.push({
-              type: "tool_result",
-              tool_use_id: block.id,
-              content: result,
-            });
-          }
-        }
-
-        messages.push({ role: "assistant", content: contentBlocks });
-
-        if (toolResults.length === 0) break;
-        messages.push({ role: "user", content: toolResults });
-      }
-
+      messages.push(...response.messages);
       console.log();
-    } catch (err: any) {
+    } catch (err) {
       if (err?.code === "ERR_USE_AFTER_CLOSE") break;
       console.log(`${RED}⏺ Error: ${err}${RESET}`);
     }

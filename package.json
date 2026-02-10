@@ -8,10 +8,16 @@
   },
   "scripts": {
     "start": "bun nanocode.ts",
-    "typecheck": "tsc"
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "bun-types": "latest",
     "typescript": "^5"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "^3.0.40",
+    "@ai-sdk/openai": "^3.0.26",
+    "ai": "^6.0.78",
+    "zod": "^4.3.6"
   }
 }
