@@ -1,0 +1,17 @@
+{
+  "name": "nanocode",
+  "version": "0.1.0",
+  "description": "Minimal claude code alternative",
+  "type": "module",
+  "bin": {
+    "nanocode": "nanocode.ts"
+  },
+  "scripts": {
+    "start": "bun nanocode.ts",
+    "typecheck": "tsc"
+  },
+  "devDependencies": {
+    "bun-types": "latest",
+    "typescript": "^5"
+  }
+}
