@@ -4,7 +4,7 @@
 import { $, Glob } from "bun";
 import { readFileSync, writeFileSync, statSync, readdirSync } from "fs";
 import { join, resolve } from "path";
-import { generateText, tool, stepCountIs } from "ai";
+import { generateText, tool, stepCountIs, type ModelMessage } from "ai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
@@ -29,12 +29,19 @@ const BLUE = "\x1b[34m",
   GREEN = "\x1b[32m",
   RED = "\x1b[31m";
 
-function logged(name, description, inputSchema, fn) {
+function logged<T extends z.ZodType>(
+  name: string,
+  description: string,
+  inputSchema: T,
+  fn: (args: z.infer<T>) => string | Promise<string>,
+) {
   return tool({
     description,
     inputSchema,
-    execute: async (args) => {
-      const preview = String(Object.values(args)[0] ?? "").slice(0, 50);
+    execute: async (args: z.infer<T>) => {
+      const preview = String(
+        Object.values(args as Record<string, unknown>)[0] ?? "",
+      ).slice(0, 50);
       console.log(
         `\n${GREEN}⏺ ${name[0].toUpperCase()}${name.slice(1)}${RESET}(${DIM}${preview}${RESET})`,
       );
@@ -137,9 +144,9 @@ const tools = {
     ({ pat, path: searchPath }) => {
       const pattern = new RegExp(pat);
       const basePath = resolve(searchPath ?? ".");
-      const hits = [];
+      const hits: string[] = [];
 
-      function walk(dir) {
+      function walk(dir: string) {
         if (hits.length >= 50) return;
         try {
           for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -185,7 +192,7 @@ function separator() {
   return `${DIM}${"─".repeat(Math.min(process.stdout.columns ?? 80, 80))}${RESET}`;
 }
 
-function renderMarkdown(text) {
+function renderMarkdown(text: string) {
   return text.replace(/\*\*(.+?)\*\*/g, `${BOLD}$1${RESET}`);
 }
 
@@ -194,12 +201,12 @@ async function main() {
     `${BOLD}nanocode${RESET} | ${DIM}${MODEL_ID} (${OPENROUTER_KEY ? "OpenRouter" : "Anthropic"}) | ${process.cwd()}${RESET}\n`,
   );
 
-  const messages = [];
+  const messages: ModelMessage[] = [];
   const rl = require("readline").createInterface({
     input: process.stdin,
     output: process.stdout,
   });
-  const ask = () =>
+  const ask = (): Promise<string> =>
     new Promise((resolve) => {
       rl.question(`${BOLD}${BLUE}❯${RESET} `, resolve);
     });
@@ -220,7 +227,7 @@ async function main() {
 
       messages.push({ role: "user", content: userInput });
 
-      const { response } = await generateText({
+      const result = await generateText({
         model,
         system: `Concise coding assistant. cwd: ${process.cwd()}`,
         messages,
@@ -232,9 +239,9 @@ async function main() {
         },
       });
 
-      messages.push(...response.messages);
+      messages.push(...result.response.messages);
       console.log();
-    } catch (err) {
+    } catch (err: any) {
       if (err?.code === "ERR_USE_AFTER_CLOSE") break;
       console.log(`${RED}⏺ Error: ${err}${RESET}`);
     }
