@@ -18,7 +18,7 @@ const model = OPENROUTER_KEY
   ? createOpenAI({
       baseURL: "https://openrouter.ai/api/v1",
       apiKey: OPENROUTER_KEY,
-    })(MODEL_ID)
+    }).chat(MODEL_ID)
   : createAnthropic()(MODEL_ID);
 
 const RESET = "\x1b[0m",
