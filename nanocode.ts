@@ -122,17 +122,13 @@ const tools = {
     z.object({ pat: z.string(), path: z.string().optional() }),
     ({ pat, path: basePath }) => {
       const base = basePath ?? ".";
-      const files = [];
-      for (const match of new Glob(pat).scanSync({ cwd: resolve(base) })) {
-        const full = join(base, match);
-        try {
-          const st = statSync(full);
-          if (st.isFile()) files.push({ path: full, mtime: st.mtimeMs });
-        } catch {
-          files.push({ path: full, mtime: 0 });
-        }
-      }
-      files.sort((a, b) => b.mtime - a.mtime);
+      const files = [...new Glob(pat).scanSync({ cwd: resolve(base) })]
+        .map((match) => {
+          const path = join(base, match);
+          try { return { path, mtime: statSync(path).mtimeMs }; }
+          catch { return { path, mtime: 0 }; }
+        })
+        .sort((a, b) => b.mtime - a.mtime);
       return files.map((f) => f.path).join("\n") || "none";
     },
   ),
@@ -143,32 +139,19 @@ const tools = {
     z.object({ pat: z.string(), path: z.string().optional() }),
     ({ pat, path: searchPath }) => {
       const pattern = new RegExp(pat);
-      const basePath = resolve(searchPath ?? ".");
+      const base = resolve(searchPath ?? ".");
       const hits: string[] = [];
-
-      function walk(dir: string) {
-        if (hits.length >= 50) return;
+      for (const rel of readdirSync(base, { recursive: true })) {
+        if (hits.length >= 50) break;
+        const full = join(base, rel as string);
         try {
-          for (const entry of readdirSync(dir, { withFileTypes: true })) {
-            if (hits.length >= 50) return;
-            const full = join(dir, entry.name);
-            if (entry.isDirectory()) {
-              if (!entry.name.startsWith(".") && entry.name !== "node_modules")
-                walk(full);
-            } else if (entry.isFile()) {
-              try {
-                const lines = readFileSync(full, "utf-8").split("\n");
-                for (let i = 0; i < lines.length && hits.length < 50; i++) {
-                  if (pattern.test(lines[i]))
-                    hits.push(`${full}:${i + 1}:${lines[i]}`);
-                }
-              } catch {}
-            }
+          const lines = readFileSync(full, "utf-8").split("\n");
+          for (let i = 0; i < lines.length && hits.length < 50; i++) {
+            if (pattern.test(lines[i]))
+              hits.push(`${full}:${i + 1}:${lines[i]}`);
           }
         } catch {}
       }
-
-      walk(basePath);
       return hits.join("\n") || "none";
     },
   ),
