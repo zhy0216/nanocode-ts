@@ -216,7 +216,7 @@ async function main() {
         messages,
         tools,
         maxOutputTokens: 8192,
-        stopWhen: stepCountIs(10),
+        stopWhen: stepCountIs(256),
         onStepFinish({ text }) {
           if (text) console.log(`\n${CYAN}⏺${RESET} ${renderMarkdown(text)}`);
         },
